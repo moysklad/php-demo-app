@@ -257,7 +257,7 @@
         }
     </style>
     <script type="text/javascript"
-            src="https://cdn.jsdelivr.net/npm/@moysklad/js-widget-sdk@1.3.0/dist/widget.min.js"></script>
+            src="https://cdn.jsdelivr.net/npm/@moysklad/js-widget-sdk@1.4.0/dist/widget.min.js"></script>
 </head>
 <body>
 <main>
@@ -364,7 +364,19 @@
     const getObjectUrl = <?= json_encode($getObjectUrl ?? '') ?>;
     const objectEl = document.getElementById('object');
 
-    const AUTO_OPEN_FEEDBACK_DELAY_MS = 1000;
+    const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+    const USER_CONTEXT_UNAVAILABLE = 'Контекст пользователя недоступен';
+    const OBJECT_LOAD_ERROR = 'Не удалось загрузить объект';
+
+    const describeError = (error) => {
+        if (error instanceof Error) {
+            return {message: error.message || String(error), name: error.name};
+        }
+        if (error && typeof error === 'object' && 'message' in error) {
+            return {message: String(error.message), ...(error.name ? {name: String(error.name)} : {})};
+        }
+        return {message: String(error)};
+    };
 
     const sdkNamespace = window.WidgetSDK;
     // Защита на случай, если SDK-скрипт не загрузился.
@@ -503,129 +515,203 @@
         setSdkControlsEnabled(true);
 
         const userEl = document.getElementById('user');
-        let contextNonce = '';
-        let pendingObjectId = null;
+        const setUserLabel = (label) => {
+            if (userEl) {
+                userEl.textContent = label;
+            }
+        };
+        const setObjectText = (text) => {
+            if (objectEl) {
+                objectEl.textContent = text;
+            }
+        };
 
-        // Open может прийти раньше, чем сессия поднимется, поэтому objectId ждет контекст.
-        const initializeUserContext = async () => {
+        let contextNonce = null;
+        let contextRequest = null;
+        let activeOpenSeq = 0;
+
+        const postJson = (url, body) => fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json'},
+            body,
+            signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+        });
+
+        const failUserContext = (label, payload) => {
+            widgetLog(label, payload);
+            setUserLabel(USER_CONTEXT_UNAVAILABLE);
+            return null;
+        };
+
+        const requestUserContext = async () => {
             let token = null;
 
             try {
-                token = await sdk.requestUserContextToken();
+                token = await sdk.requestUserContextToken({timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS});
             } catch (error) {
-                widgetLog('requestUserContextToken error', {message: error.message || String(error), name: error.name});
-                userEl.textContent = 'Контекст пользователя недоступен';
-                return;
+                return failUserContext('requestUserContextToken error', describeError(error));
             }
 
-            const request = new Request('user-context.php', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({token}),
-                credentials: 'same-origin',
-            });
+            const body = JSON.stringify({token});
             token = null;
 
             try {
-                const response = await fetch(request);
+                const response = await postJson('user-context.php', body);
                 const payload = await response.json().catch(() => null);
 
-                if (!response.ok || !payload || !payload.user) {
-                    widgetLog('user context exchange failed', {status: response.status, code: payload && payload.code});
-                    userEl.textContent = 'Контекст пользователя недоступен';
+                if (!response.ok || !payload || !payload.user || !payload.contextNonce) {
+                    return failUserContext('user context exchange failed', {
+                        status: response.status,
+                        code: payload && payload.code,
+                    });
+                }
+
+                contextNonce = payload.contextNonce;
+                setUserLabel(`${payload.user.userUid} (${payload.user.role})`);
+                widgetLog('user context ready', payload.user);
+                return contextNonce;
+            } catch (error) {
+                return failUserContext('user context exchange error', describeError(error));
+            }
+        };
+
+        const ensureUserContext = (staleNonce) => {
+            if (staleNonce !== undefined && contextNonce === staleNonce) {
+                contextNonce = null;
+            }
+
+            if (contextNonce !== null) {
+                return Promise.resolve(contextNonce);
+            }
+
+            if (!contextRequest) {
+                contextRequest = requestUserContext().finally(() => {
+                    contextRequest = null;
+                });
+            }
+
+            return contextRequest;
+        };
+
+        const loadObject = async (objectId, initialNonce) => {
+            let usedNonce = initialNonce;
+            // Передаем cookie той же origin, чтобы backend мог прочитать PHP-сессию.
+            let response = await postJson(getObjectUrl, JSON.stringify({contextNonce: usedNonce, objectId}));
+
+            if (response.status === 401) {
+                if (response.body && typeof response.body.cancel === 'function') {
+                    void response.body.cancel().catch(() => undefined);
+                }
+                widgetLog('object fetch unauthorized, refreshing user context', {status: 401});
+
+                const refreshedNonce = await ensureUserContext(usedNonce);
+                if (refreshedNonce === null) {
+                    return null;
+                }
+
+                usedNonce = refreshedNonce;
+                response = await postJson(getObjectUrl, JSON.stringify({contextNonce: usedNonce, objectId}));
+            }
+
+            const text = await response.text();
+
+            if (!response.ok) {
+                if (response.status === 401 && contextNonce === usedNonce) {
+                    contextNonce = null;
+                }
+                throw new Error(`HTTP ${response.status}: ${text}`);
+            }
+
+            return text;
+        };
+
+        /**
+         * Подготовка виджета при событии Open:
+         * - контекст пользователя запрашивается один раз на iframe и переиспользуется между Open;
+         * - при 401 от getObjectUrl контекст обновляется и загрузка объекта повторяется один раз;
+         * - на каждый актуальный Open в конце подготовки (успех, ошибка или таймаут) отправляется OpenFeedback.
+         */
+        const handleOpen = async (message) => {
+            widgetLog('Event: Open', message);
+
+            const openSeq = ++activeOpenSeq;
+            const isCurrentOpen = () => activeOpenSeq === openSeq;
+            const objectId = message && message.objectId != null ? String(message.objectId).trim() : '';
+            const fallbackObject = objectId === '' ? '—' : OBJECT_LOAD_ERROR;
+
+            try {
+                const nonce = await ensureUserContext();
+                if (!isCurrentOpen()) {
                     return;
                 }
 
-                contextNonce = payload.contextNonce || '';
-                userEl.textContent = `${payload.user.userUid} (${payload.user.role})`;
-                widgetLog('user context ready', payload.user);
+                if (nonce === null) {
+                    setObjectText(fallbackObject);
+                    return;
+                }
 
-                if (pendingObjectId) {
-                    const objectId = pendingObjectId;
-                    pendingObjectId = null;
-                    loadObject(objectId);
+                if (objectId === '') {
+                    setObjectText('—');
+                    widgetLog('object fetch skipped', {reason: 'missing objectId'});
+                    return;
+                }
+
+                if (!getObjectUrl) {
+                    setObjectText('—');
+                    widgetLog('object fetch skipped', {reason: 'missing getObjectUrl'});
+                    return;
+                }
+
+                const text = await loadObject(objectId, nonce);
+                if (isCurrentOpen()) {
+                    setObjectText(text ?? OBJECT_LOAD_ERROR);
                 }
             } catch (error) {
-                widgetLog('user context exchange error', {message: error.message || String(error)});
-                userEl.textContent = 'Контекст пользователя недоступен';
+                if (!isCurrentOpen()) {
+                    return;
+                }
+
+                widgetLog('object fetch error', describeError(error));
+                setObjectText(fallbackObject);
+            } finally {
+                if (isCurrentOpen()) {
+                    widgetLog('openFeedback sent', sdk.openFeedback(message ? message.messageId : undefined));
+                }
             }
         };
 
-        const loadObject = (objectId) => {
-            if (!objectEl || !getObjectUrl) {
-                return;
-            }
-
-            if (!contextNonce) {
-                pendingObjectId = objectId;
-                widgetLog('object fetch deferred', {reason: 'waiting for user context'});
-                return;
-            }
-
-            // Передаем cookie той же origin, чтобы backend мог прочитать PHP-сессию.
-            fetch(getObjectUrl, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    contextNonce,
-                    objectId
-                })
-            })
-                .then(async response => {
-                    const text = await response.text();
-
-                    if (!response.ok) {
-                        throw new Error(`HTTP ${response.status}: ${text}`);
-                    }
-
-                    return text;
-                })
-                .then(text => {
-                    objectEl.textContent = text;
-                })
-                .catch(error => {
-                    widgetLog('object fetch error', {message: error.message || String(error)});
-                });
+        const validateObjectState = (_nextState, _diffMap) => {
+            // TODO: добавьте проверку состояния/изменений документа под бизнес-логику решения.
+            // При valid: false message обязателен (до 100 символов) — его хост покажет пользователю при сохранении.
+            // Пример:
+            // if (typeof _nextState.description === 'string' && _nextState.description.trim() === '') {
+            //     return {valid: false, message: 'Заполните комментарий к документу'};
+            // }
+            return {valid: true, message: ''};
         };
 
-        // Автоматически отправляем openFeedback после события Open.
-        const maybeAutoOpenFeedback = (openMessage) => {
-            const resolvedId = openMessage?.messageId;
-
-            setTimeout(() => {
-                const res = sdk.openFeedback(resolvedId);
-
-                widgetLog('auto openFeedback sent', res);
-            }, AUTO_OPEN_FEEDBACK_DELAY_MS);
-        };
-
+        // Open (и иногда Change) приходят до подписки — js-widget-sdk ≥ 1.4 доигрывает их позднему подписчику.
+        // Open запускает подготовку (контекст + загрузка объекта) и шлет OpenFeedback в конце; Change отвечает сразу.
         sdk.onOpen(message => {
-            widgetLog('Event: Open', message);
-            maybeAutoOpenFeedback(message);
-
-            if (message && message.objectId) {
-                loadObject(message.objectId);
-            } else {
-                widgetLog('object fetch skipped', {reason: 'missing objectId'});
-            }
+            objectState = {};
+            void handleOpen(message);
         });
         sdk.onOpenPopup(message => widgetLog('Event: OpenPopup', message));
         sdk.onChange(message => {
             widgetLog('Event: Change', message);
 
-            if (!message || !message.objectState) {
-                widgetLog('Change ignored', {reason: 'missing objectState'});
-                return;
-            }
-
-            const diffMap = diffs(objectState, message.objectState);
-
+            const nextState =
+                message && message.objectState && typeof message.objectState === 'object' ? message.objectState : {};
+            const diffMap = diffs(objectState, nextState);
             widgetLog('Event: Change (diff)', formatDiffs(diffMap));
+            objectState = nextState;
 
-            objectState = message.objectState;
+            const {valid, message: validationMessage} = validateObjectState(nextState, diffMap);
+            widgetLog(
+                'validationFeedback sent',
+                sdk.validationFeedback(valid, validationMessage, message ? message.messageId : undefined)
+            );
         });
         sdk.onSave(message => widgetLog('Event: Save', message));
 
@@ -741,8 +827,6 @@
 
             widgetLog('closePopup sent', res);
         });
-
-        initializeUserContext();
     }
 </script>
 </body>

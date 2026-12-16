@@ -12,7 +12,7 @@
     "node": ">=24.0.0"
   },
   "dependencies": {
-    "@moysklad/js-widget-sdk": "1.3.0",
+    "@moysklad/js-widget-sdk": "1.4.0",
     "@moysklad/uikit": "31.20.0",
     "@tanstack/react-table": "8.21.3",
     "react": "18.3.1",
@@ -23,5 +23,8 @@
     "@types/react-dom": "18.3.1",
     "esbuild": "0.28.1",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "nanoid": "5.1.16"
   }
 }
