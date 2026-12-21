@@ -6,7 +6,12 @@ flock($file, LOCK_EX);
 $state = json_decode(stream_get_contents($file), true);
 $index = count($state['calls']);
 $response = $state['responses'][min($index, count($state['responses']) - 1)];
-$state['calls'][] = ['at' => microtime(true), 'method' => $_SERVER['REQUEST_METHOD'], 'url' => $_SERVER['REQUEST_URI']];
+$call = ['at' => microtime(true), 'method' => $_SERVER['REQUEST_METHOD'], 'url' => $_SERVER['REQUEST_URI']];
+// [feature:global-buttons] тело завершения без заголовков авторизации.
+if (str_ends_with($_SERVER['REQUEST_URI'], '/button/complete')) {
+    $call['body'] = json_decode(file_get_contents('php://input'), true);
+}
+$state['calls'][] = $call;
 rewind($file);
 ftruncate($file, 0);
 fwrite($file, json_encode($state));

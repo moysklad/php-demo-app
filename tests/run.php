@@ -126,13 +126,13 @@ function endpoint(string $method, ?array $context = null, string $path = '/utils
 }
 
 // Запрос МоегоСклада к Vendor API решения под service JWT; без $authorized — без заголовка Authorization.
-function vendorRequest(string $method, string $path, ?array $body = null, bool $authorized = true): array
+function vendorRequest(string $method, string $path, ?array $body = null, bool $authorized = true, ?string $token = null): array
 {
     global $appUrl;
     $curl = curl_init($appUrl . '/api/vendor-endpoint.php/api/moysklad/vendor/1.0/apps/' . $path);
     $headers = ['Content-Type: application/json'];
     if ($authorized) {
-        $headers[] = 'Authorization: Bearer ' . buildJWT();
+        $headers[] = 'Authorization: Bearer ' . ($token ?? buildJWT());
     }
     curl_setopt_array($curl, [CURLOPT_RETURNTRANSFER => true, CURLOPT_CUSTOMREQUEST => $method,
         CURLOPT_TIMEOUT => 10, CURLOPT_HTTPHEADER => $headers,
@@ -209,12 +209,106 @@ try {
     putenv('MOYSKLAD_VENDOR_API_URL=' . $apiUrl);
     cfg()->moyskladJsonApiEndpointUrl = $apiUrl;
     cfg()->moyskladVendorApiEndpointUrl = $apiUrl;
-    $appUrl = startServer(['-t', __DIR__ . '/../src/php']);
+    $appUrl = startServer([
+        '-d', 'disable_functions=sleep',
+        '-d', 'auto_prepend_file=' . __DIR__ . '/mock-sleep.php',
+        '-t', __DIR__ . '/../src/php',
+    ]);
     $app = new AppInstance(cfg()->appId, 'account');
     $app->accessToken = 'test-token';
     $app->persist();
 
     $tests = [
+        // [feature:global-buttons] контракт без документа, дескриптор и общий JWT.
+        'testGlobalButtonsAndJwt' => function (): void {
+            $path = 'test-app/account/button';
+            $global = ['buttonName' => 'show-notification', 'extensionPoint' => 'global.application.menu'];
+            same(vendorRequest('POST', $path, $global, false)['status'], 401);
+            $secret = cfg()->secretKey;
+            cfg()->secretKey = str_repeat('x', 64);
+            $invalid = buildJWT();
+            cfg()->secretKey = $secret;
+            same(vendorRequest('POST', $path, $global, token: $invalid)['status'], 401);
+            $token = buildJWT();
+            same(vendorRequest('POST', $path, $global, token: $token)['status'], 200);
+            same(vendorRequest('POST', $path, $global, token: $token)['status'], 401);
+            foreach ([
+                'show-notification' => ['action' => 'showNotification', 'params' => ['text' => 'Кнопка нажата в глобальном меню решений']],
+                'navigate-to' => ['action' => 'navigateTo', 'params' => ['url' => 'https://www.moysklad.ru/']],
+                'show-popup' => ['action' => 'showPopup', 'params' => [
+                    'popupName' => 'some-popup', 'popupParameters' => ['paramStr' => 'Hello', 'paramInt' => 777],
+                ]],
+            ] as $name => $expected) {
+                $response = vendorRequest('POST', $path, ['buttonName' => $name, 'extensionPoint' => 'global.application.menu']);
+                same($response['status'], 200);
+                same($response['body'], $expected);
+            }
+            same(vendorRequest('POST', $path, [
+                'buttonName' => 'show-notification', 'extensionPoint' => 'global.application.menu',
+                'objectId' => 'object-1', 'selected' => [['id' => 'object-1']],
+            ])['body']['params']['text'], 'Кнопка нажата в глобальном меню решений');
+            same(vendorRequest('POST', $path, ['buttonName' => 'global-async', 'objectId' => 'object-1'])['body'], []);
+            same(vendorRequest('POST', $path, ['buttonName' => 'navigate-to', 'objectId' => 'object-1'])['body']['params']['url'],
+                'https://api.whatsapp.com/send/?phone=%2B79127775533');
+            same(vendorRequest('POST', $path, ['buttonName' => 'show-popup', 'objectId' => 'object-1'])['body']['action'], 'showPopup');
+            same(vendorRequest('POST', $path, ['buttonName' => 'show-notification', 'selected' => [['id' => 'object-1']]])['body']['action'], 'showNotification');
+            $descriptor = page('/utils/generate-descriptor.php')['body'];
+            preg_match_all('/<button name="([^"]+)"[^>]*>([\s\S]*?)<\/button>/', $descriptor, $buttons, PREG_SET_ORDER);
+            $locations = [];
+            same(count($buttons), 4);
+            foreach ($buttons as $button) {
+                preg_match_all('/<([a-z.]+)\/>/', $button[2], $matches);
+                $locations[$button[1]] = $matches[1];
+            }
+            same($locations, [
+                'show-notification' => ['document.customerorder.edit', 'document.customerorder.list', 'global.application.menu'],
+                'navigate-to' => ['document.customerorder.edit', 'global.application.menu'],
+                'show-popup' => ['document.customerorder.edit', 'global.application.menu'],
+                'global-async' => ['global.application.menu'],
+            ]);
+        },
+        // [feature:global-buttons] HTTP-ответ отправлен до работы, UUID сохраняется при завершении.
+        'testGlobalAsyncResponseAndCompletion' => function () use ($directory): void {
+            queueResponses([['status' => 200, 'body' => '']]);
+            $path = 'test-app/account/button';
+            $body = ['buttonName' => 'global-async', 'extensionPoint' => 'global.application.menu'];
+            same(vendorRequest('POST', $path, $body, false)['status'], 401);
+            same(calls(), []);
+            $delayFile = $directory . '/button-delay';
+            $delay = fopen($delayFile, 'w');
+            flock($delay, LOCK_EX);
+            try {
+                $response = vendorRequest('POST', $path, $body);
+                same(calls(), []);
+                flock($delay, LOCK_UN);
+
+                $deadline = microtime(true) + 5;
+                while (count(calls()) < 1 && microtime(true) < $deadline) {
+                    usleep(10000);
+                }
+                $completed = calls();
+                same(count($completed), 1);
+                same(file_get_contents($delayFile), '15');
+            } finally {
+                fclose($delay);
+                unlink($delayFile);
+            }
+            same($response['status'], 200);
+            same($response['body']['async'], true);
+            same($response['body']['action'], 'showNotification');
+            $id = $response['body']['params']['asyncProcessId'];
+            check((bool)preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/D', $id), 'Not UUID v4');
+            same($completed[0]['method'], 'POST');
+            same($completed[0]['url'], '/apps/test-app/button/complete');
+            same($completed[0]['body'], ['asyncProcessId' => $id, 'notification' => ['text' => 'Фоновая операция из глобального меню решений завершена']]);
+        },
+        // [feature:global-buttons] Завершение отправляется один раз даже при 429.
+        'testButtonCompletionDoesNotRetry' => function (): void {
+            queueResponses([['status' => 429, 'headers' => ['X-Lognex-Retry-After' => '5000']]]);
+            $response = vendorApi()->completeButtonProcess('test-app', 'process-1', 'Готово');
+            same($response['status'], 429);
+            same(count(calls()), 1);
+        },
         // Жизненный цикл решения через Vendor endpoint: настройки переживают Suspend и Uninstall.
         'testVendorLifecycleKeepsSettings' => function (): void {
             $path = 'test-app/lifecycle';
@@ -478,17 +572,25 @@ try {
             databaseConnection()->exec('UPDATE http_rate_limit SET last_used_at = 0, not_before = 0, spacing_ms = 1000');
             same($gate->reserveDelay(), 0);
 
+            // Резервируем слоты на минуту вперёд без ожидания. Каждый процесс сдвигает очередь на 200 мс.
             $gate = new LognexRateLimitGate('parallel-api', 'parallel-token');
-            $gate->observe(200, ['x-ratelimit-limit' => '2', 'x-lognex-retry-timeinterval' => '400']);
+            $gate->observe(429, ['x-lognex-retry-after' => '60000',
+                'x-ratelimit-limit' => '2', 'x-lognex-retry-timeinterval' => '400']);
+            $readQueue = databaseConnection()->prepare('SELECT not_before FROM http_rate_limit WHERE gate_key = ?');
+            $key = hash('sha256', "parallel-api\0parallel-token");
+            $readQueue->execute([$key]);
+            $firstSlot = (int)$readQueue->fetchColumn();
+
             $workers = [];
             for ($i = 0; $i < 5; $i++) {
                 $workers[] = startWorker(['reserve']);
             }
-            $slots = array_map(static fn($worker) => finishWorker($worker)['slot'], $workers);
-            sort($slots);
-            for ($i = 1; $i < count($slots); $i++) {
-                check($slots[$i] - $slots[$i - 1] >= 180, 'Workers reserved the same slot');
+            foreach ($workers as $worker) {
+                finishWorker($worker);
             }
+
+            $readQueue->execute([$key]);
+            same((int)$readQueue->fetchColumn(), $firstSlot + 5 * 200);
         },
         'testSessionRefreshInterval' => function (): void {
             [$sid, $nonce] = sessionContext(true);

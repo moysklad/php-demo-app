@@ -102,19 +102,20 @@ switch ($method) {
 
             header("Content-Type: application/json");
 
-            if (!empty($data->objectId)) {
-                echo json_encode(processDocumentButtonClick(
-                    (string)($data->buttonName ?? ''),
-                    (string)($data->extensionPoint ?? ''),
-                    (string)$data->objectId,
-                    $data->user ?? null
-                ));
+            $buttonName = (string)($data->buttonName ?? '');
+            $extensionPoint = (string)($data->extensionPoint ?? '');
+
+            // [feature:global-buttons] Глобальный клик без документа и выделения.
+            if ($extensionPoint === 'global.application.menu') {
+                if ($buttonName === 'global-async') {
+                    startAsyncButton($appId);
+                } else {
+                    echo json_encode(processButtonClick($buttonName, $extensionPoint));
+                }
+            } elseif (!empty($data->objectId)) {
+                echo json_encode(processButtonClick($buttonName, $extensionPoint, (string)$data->objectId, $data->user ?? null));
             } elseif (!empty($data->selected) && is_iterable($data->selected)) {
-                echo json_encode(processListButtonClick(
-                    (string)($data->buttonName ?? ''),
-                    (string)($data->extensionPoint ?? ''),
-                    $data->selected
-                ));
+                echo json_encode(processListButtonClick($buttonName, $extensionPoint, $data->selected));
             }
 
             log_message('INFO', "Button processed for appId=$appId on accountId=$accountId by user=" . print_r($data->user ?? null, true));

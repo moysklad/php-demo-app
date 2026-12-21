@@ -78,21 +78,30 @@
             </uses>
         </popup>
     </popups>
+<?php // [feature:global-buttons] Кнопки глобального меню решений. ?>
     <buttons>
         <button name="show-notification" title="Отобразить уведомление">
             <locations>
                 <document.customerorder.edit/>
                 <document.customerorder.list/>
+                <global.application.menu/>
             </locations>
         </button>
         <button name="navigate-to" title="Открыть ссылку">
             <locations>
                 <document.customerorder.edit/>
+                <global.application.menu/>
             </locations>
         </button>
         <button name="show-popup" title="Открыть popup">
             <locations>
                 <document.customerorder.edit/>
+                <global.application.menu/>
+            </locations>
+        </button>
+        <button name="global-async" title="Запустить фоновую операцию">
+            <locations>
+                <global.application.menu/>
             </locations>
         </button>
     </buttons>
