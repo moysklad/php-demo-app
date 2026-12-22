@@ -349,6 +349,15 @@ function currentEpochMs(): int
 class VendorApi
 {
 
+    // [feature:global-buttons] завершение фоновой операции.
+    function completeButtonProcess(string $appId, string $processId, string $text): array
+    {
+        return makeHttpRequestDetailed(
+            'POST', cfg()->moyskladVendorApiEndpointUrl . '/apps/' . rawurlencode($appId) . '/button/complete',
+            buildJWT(), json_encode(['asyncProcessId' => $processId, 'notification' => ['text' => $text]]),
+            logBody: false, maxRetries: 0);
+    }
+
     /**
      * Меняет одноразовый токен из requestUserContextToken() на контекст пользователя.
      *
